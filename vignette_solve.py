@@ -127,6 +127,36 @@ class _Progress:
         del self.task
 
 
+class LogProgress:
+    """Progress callback printing every ~10 % to stdout (farm renders, ``nuke -x``)."""
+
+    def __init__(self, title, total):
+        self.total, self.done, self.shown = max(1, total), 0, -1
+        print("[vignette] %s" % title)
+        sys.stdout.flush()
+
+    def __call__(self, msg):
+        self.done += 1
+        pct = min(99, int(100 * self.done / self.total)) // 10 * 10
+        if pct != self.shown:
+            self.shown = pct
+            print("[vignette]   %3d%%  %s" % (pct, msg))
+            sys.stdout.flush()
+        return False
+
+    def close(self):
+        pass
+
+
+def _gui():
+    return nuke is not None and bool(nuke.env.get("gui"))
+
+
+def _progress_cls():
+    """A progress bar in the GUI, log lines in terminal / farm renders."""
+    return _Progress if _gui() else LogProgress
+
+
 class NullProgress:
     """Progress callback that never cancels (headless use)."""
 
@@ -271,7 +301,13 @@ def probe(plate_fn, flow_fn, plate_range, flow_range, names=("plate", "flow"), t
     if flow_hdr:
         lines.append(size(flow_hdr))
         if plate_hdr and (plate_hdr["width"], plate_hdr["height"]) != (flow_hdr["width"], flow_hdr["height"]):
-            lines.append("   WARNING: flow format differs from plate")
+            pa = plate_hdr["width"] / float(max(1, plate_hdr["height"]))
+            fa = flow_hdr["width"] / float(max(1, flow_hdr["height"]))
+            if abs(pa / fa - 1.0) < 0.01:
+                lines.append("   flow is %.3gx the plate resolution - resampled to it"
+                             % (flow_hdr["width"] / float(plate_hdr["width"])))
+            else:
+                lines.append("   WARNING: flow format differs from plate (aspect %.3f vs %.3f)" % (fa, pa))
     if flow_missing:
         lines.append("   missing: %d frames (first %d)" % (len(flow_missing), flow_missing[0]))
     if flow_bad:
@@ -451,7 +487,7 @@ def auto_setup(an, plate_fn, flow_fn, first, last, flow_v_sign=-1.0, fb_thresh=1
     """
     import numpy as np
     if progress_factory is None:
-        progress_factory = _Progress if nuke is not None else NullProgress
+        progress_factory = _progress_cls() if nuke is not None else NullProgress
     cands = _candidates(an, first, last)
     if not cands:
         raise RuntimeError("no flow layer has usable frames in %d-%d" % (first, last))
@@ -604,27 +640,21 @@ def analyse(group, quiet=False):
     plate = _upstream_read(group, 0)
     flow = _upstream_read(group, 1)
     if plate is None or flow is None:
-        nuke.message("Connect a plate Read (input 0) and a flow Read (input 1).")
+        msg = "Connect a plate Read (input 0) and a flow Read (input 1)."
+        if quiet:
+            raise RuntimeError("%s: %s" % (group.name(), msg))
+        nuke.message(msg)
         return None
 
     plate_fn, flow_fn = _path_fn(plate), _path_fn(flow)
     pf, pl_ = _read_range(plate)
     ff, fl = _read_range(flow)
     total = (pl_ - pf + 1) + (fl - ff + 1)
-    task = nuke.ProgressTask("VignetteFromMotion: analysing")
-    done = 0
-
-    def tick(msg):
-        nonlocal done
-        done += 1
-        task.setProgress(int(100 * done / max(1, total)))
-        task.setMessage(msg)
-        return task.isCancelled()
-
+    tick = _progress_cls()("VignetteFromMotion: analysing", total)
     try:
         probed = probe(plate_fn, flow_fn, (pf, pl_), (ff, fl), (plate.name(), flow.name()), tick)
     finally:
-        del task
+        tick.close()
     if probed is None:
         return None
     an, lines = probed
@@ -707,15 +737,19 @@ def knob_changed(group, knob):
             _apply_option(group, opts[i])
 
 
-def solve(group):
+def solve_core(group, progress=None):
+    """Analyse (if needed) + Solve without dialogs; sets the result knobs.
+
+    Runs the analysis again when there is none or the Reads were repointed,
+    otherwise keeps the settings under 'advanced' (they may be hand-tuned).
+    Returns ``(res, info)``; raises on any problem, ``vf.Cancelled`` if cancelled.
+    """
     if nuke is None:
         raise RuntimeError("solve() must run inside Nuke")
-
     plate = _upstream_read(group, 0)
     flow = _upstream_read(group, 1)
     if plate is None or flow is None:
-        nuke.message("Connect a plate (input 0) and a flow (input 1).")
-        return
+        raise RuntimeError("Connect a plate (input 0) and a flow (input 1).")
 
     # Analysis tells us on which frames each flow layer exists; (re)run it if
     # missing or if the Reads were repointed since.
@@ -723,7 +757,7 @@ def solve(group):
     if not an or an.get("sources") != [plate["file"].value(), flow["file"].value()]:
         an = analyse(group, quiet=True)
         if an is None:
-            return
+            raise vf.Cancelled("analysis cancelled")
 
     channels = tuple(group["%s_channel" % c].value() for c in _FLOW_COMPS)
     # 0 = direct (SmartVector: a pre-baked stride layer, e.g. f64; stride = gap).
@@ -735,17 +769,13 @@ def solve(group):
     samples = int(group["num_samples"].value())
     layer = _layer_of(channels)
     if layer in an["layers"]:
-        try:
-            frames = source_frames(an, mode, layer, stride, first, last, samples)
-        except ValueError as e:
-            nuke.message(str(e))
-            return
+        frames = source_frames(an, mode, layer, stride, first, last, samples)   # ValueError
     else:
         print("[vignette] layer %r not in analysis - sampling blindly" % layer)
         frames = sample_frames(first, last, stride, samples)
 
     steps = len(frames) if mode == 0 else len(frames) * max(vf.chain_offsets(stride))
-    prog = _Progress("VignetteFromMotion: solving", steps)
+    prog = progress or _progress_cls()("VignetteFromMotion: solving", steps)
     try:
         print("[vignette] solving: mode=%d stride=%d frames=%s" % (mode, stride, frames))
         res = run_solve(_path_fn(plate), _path_fn(flow), mode, frames, stride, channels,
@@ -754,14 +784,6 @@ def solve(group):
                         reg_strength=float(group["reg_strength"].value()),
                         fb_thresh=float(group["fb_thresh"].value()),
                         fit_aniso=_knob_fit_aniso(group), progress=prog)
-    except vf.Cancelled:
-        print("[vignette] solve cancelled")
-        return
-    except Exception as e:
-        import traceback
-        print(traceback.format_exc())
-        nuke.message("Vignette solve failed:\n%s\n\n(traceback in the Script Editor)" % e)
-        return
     finally:
         prog.close()
 
@@ -778,12 +800,68 @@ def solve(group):
                                                   time.strftime("%Y-%m-%d %H:%M")))
     print("[vignette] done: k1=%.4f k2=%.4f k3=%.4f log_aniso=%.4f"
           % (res["k1"], res["k2"], res["k3"], res["log_aniso"]))
+
+    option = None
+    opts = an.get("options") or []
+    i = int(group["flow_source"].getValue())
+    if 0 <= i < len(opts):
+        option = opts[i]
+    info = {"plate": plate["file"].value(), "flow": flow["file"].value(),
+            "layer": layer, "mode": "direct" if mode == 0 else "chain", "stride": stride,
+            "frames": frames, "solve_range": [first, last],
+            "flow_v_sign": float(group["flow_v_sign"].value()), "order": int(group["order"].value()),
+            "fit_aniso": _knob_fit_aniso(group),
+            "flow_source": group["flow_source"].value(),
+            "corner_error": option.get("pred") if option and option.get("ok") else None,
+            "independent_samples": option.get("n_eff") if option else None}
+    return res, info
+
+
+def solve(group):
+    """Solve button: solve_core + a new Vignette node + a message."""
+    if nuke is None:
+        raise RuntimeError("solve() must run inside Nuke")
+    if _upstream_read(group, 0) is None or _upstream_read(group, 1) is None:
+        nuke.message("Connect a plate (input 0) and a flow (input 1).")
+        return
+    try:
+        res, info = solve_core(group)
+    except vf.Cancelled:
+        print("[vignette] solve cancelled")
+        return
+    except ValueError as e:                       # no usable frames for this source
+        nuke.message(str(e))
+        return
+    except Exception as e:
+        import traceback
+        print(traceback.format_exc())
+        nuke.message("Vignette solve failed:\n%s\n\n(traceback in the Script Editor)" % e)
+        return
     div = make_divisor(group, res)
     nuke.message(
         "Vignette solved:\n  k1 = %.4f\n  k2 = %.4f\n  k3 = %.4f\n  log_aniso = %.4f\n  pairs = %d\n\n"
         "New Vignette node: %s"
-        % (res["k1"], res["k2"], res["k3"], res["log_aniso"], len(frames), div.name())
+        % (res["k1"], res["k2"], res["k3"], res["log_aniso"], len(info["frames"]), div.name())
     )
+
+
+def analyse_and_solve(group):
+    """'Analyse + Solve' button: a fresh analysis (no report dialog), then Solve."""
+    if nuke is None:
+        raise RuntimeError("analyse_and_solve() must run inside Nuke")
+    if _upstream_read(group, 0) is None or _upstream_read(group, 1) is None:
+        nuke.message("Connect a plate (input 0) and a flow (input 1).")
+        return
+    try:
+        an = analyse(group, quiet=True)
+    except Exception as e:
+        import traceback
+        print(traceback.format_exc())
+        nuke.message("Analyse failed:\n%s\n\n(traceback in the Script Editor)" % e)
+        return
+    if an is None:                                  # cancelled
+        return
+    solve(group)                                    # uses this analysis (same Reads)
 
 
 def create_vignette_node(group):
@@ -795,6 +873,218 @@ def create_vignette_node(group):
     div = make_divisor(group)
     div.setSelected(True)
     return div
+
+
+# --------------------------------------------------------------------------- #
+# Solve on render: render a Write downstream of the node (farm, nuke -x, GUI)
+# --------------------------------------------------------------------------- #
+# init.py registers before_render() with nuke.addBeforeRender. When a Write is
+# rendered, every bamDeVe node upstream of it whose 'solve on render' asks for it
+# runs Analyse + Solve first, without dialogs (progress in the log, errors fail
+# the render). The k knobs drive the node's own V output, so the Write renders
+# the solved vignette. The render process never saves the script, so the result
+# also goes to files: <base>.json (values, settings, quality, lens metadata) and
+# <base>_vignette.nk (a Vignette node to paste / nodePaste in a template).
+NOT_SOLVED = "not solved yet"
+_solved_here = {}                     # node fullName -> sources solved in this process
+_META_RE = re.compile(r"lens|focal|aperture|iris|f_?number|t_?stop|camera|serial|squeeze|orig_format",
+                      re.IGNORECASE)
+
+
+def is_bamdeve(node):
+    k = node.knobs()
+    return "analysis_json" in k and "k1" in k and "flow_source" in k
+
+
+def upstream_bamdeve(node):
+    """bamDeVe nodes feeding ``node`` (follows group Inputs out of groups)."""
+    out, seen, stack = [], set(), [node]
+    while stack:
+        n = stack.pop()
+        deps = list(n.dependencies(nuke.INPUTS | nuke.HIDDEN_INPUTS))
+        if n.Class() == "Input":                       # leave the group through its input
+            parent = _parent_of(n)
+            if parent is not nuke.root() and parent is not None:
+                deps.append(parent.input(int(n["number"].value())))
+        for d in deps:
+            if d is None or d.fullName() in seen:
+                continue
+            seen.add(d.fullName())
+            if is_bamdeve(d):
+                out.append(d)
+            stack.append(d)
+    return out
+
+
+def _render_mode(group):
+    k = group.knobs().get("render_solve")
+    return "off" if k is None else k.value()          # gizmos made before it: never
+
+
+def _sources(group):
+    reads = [_upstream_read(group, i) for i in (0, 1)]
+    return tuple(r["file"].value() if r is not None else None for r in reads)
+
+
+def is_solved(group):
+    """Solved, and with the Reads it is connected to now."""
+    info = group.knobs().get("result_info")
+    if info is None or info.value() in ("", NOT_SOLVED):
+        return False
+    an = _load_analysis(group)
+    return bool(an) and tuple(an.get("sources") or ()) == _sources(group)
+
+
+_FRAME_TOKEN_RE = re.compile(r"[._-]?(#+|%0?\d*d|\$F\d*)")
+
+
+def result_base(group, write=None):
+    """Path (without extension) of the result files of a render."""
+    k = group.knobs().get("result_file")
+    raw = k.value().strip() if k is not None else ""
+    if not raw and write is not None:
+        raw = write["file"].value()
+    if not raw:
+        raise RuntimeError("%s: set 'result files' (no Write file to put them next to)" % group.name())
+    base = _FRAME_TOKEN_RE.sub("", raw)
+    if "[" in base:                                    # TCL in the path, e.g. [value root.name]
+        try:
+            base = nuke.tcl("subst", base)
+        except Exception:
+            pass
+    root, ext = os.path.splitext(base)
+    return root if ext.lower() in (".exr", ".json", ".nk", ".tif", ".tiff", ".dpx", ".png") else base
+
+
+def _plate_metadata(group, frame):
+    plate = _upstream_read(group, 0)
+    try:
+        md = plate.metadata(None, frame) if plate is not None else {}
+    except Exception:
+        try:
+            md = plate.metadata()
+        except Exception:
+            md = {}
+    return {k: (v if isinstance(v, (int, float, str)) else str(v))
+            for k, v in sorted(md.items()) if _META_RE.search(k)}
+
+
+def _tcl_str(s):
+    return '"%s"' % str(s).replace("\\", "/").replace('"', "'").replace("[", "(").replace("]", ")")
+
+
+def vignette_node_nk(res, name="Vignette", source=""):
+    """A Vignette node (same as make_divisor) as .nk text, for nodePaste."""
+    knobs = "\n".join(" addUserKnob {7 %s l %s R -1 1}\n %s %.10g" % (k, _tcl_str(lbl), k, float(res[k]))
+                      for k, lbl in (("k1", "k1"), ("k2", "k2"), ("k3", "k3"), ("log_aniso", "log aniso")))
+    temps = "\n".join("  temp_name%d %s\n  temp_expr%d %s" % (i, n, i, _tcl_str(e))
+                      for i, (n, e) in enumerate(_DIVISOR_TEMPS))
+    exprs = "\n".join("  expr%d %s" % (i, _tcl_str("parent.mode==0 ? V : parent.mode==1 ? %s/V : %s*V" % (c, c)))
+                      for i, c in enumerate("rgb"))
+    return """set cut_paste_input [stack 0]
+push $cut_paste_input
+Group {
+ name %s
+ tile_color 0x7f5f00ff
+ addUserKnob {20 User}
+ addUserKnob {26 about l "" +STARTLINE T %s}
+ addUserKnob {4 mode l output M {divisor "remove (input / V)" "apply (input * V)"}}
+%s
+ addUserKnob {26 source l "solved by" T %s}
+}
+ Input {
+  inputs 0
+  name img
+ }
+ Expression {
+%s
+%s
+  expr3 "parent.mode ? a : 1"
+  name Vignette
+ }
+ Output {
+  name Output1
+ }
+end_group
+""" % (re.sub(r"\W", "_", name), _tcl_str("Lens vignette V = 1 + k1 r^2 + k2 r^4 + k3 r^6  (anamorphic). "
+                                           "divisor: outputs V.   remove: input / V.   apply: input * V."),
+       knobs, _tcl_str(source), temps, exprs)
+
+
+def _knob_bool(group, name, default=True):
+    k = group.knobs().get(name)
+    return default if k is None else bool(k.value())
+
+
+def result_kinds(group):
+    """Which result files a render writes: subset of ("json", "nk")."""
+    return tuple(kind for kind, knob in (("json", "write_json"), ("nk", "write_nk"))
+                 if _knob_bool(group, knob))
+
+
+def write_results(group, res, info, base, write=None, seconds=None, kinds=("json", "nk")):
+    """<base>.json and/or <base>_vignette.nk (``kinds``); returns the paths written."""
+    import json
+    if not kinds:
+        print("[vignette] no result files (write .json / .nk are off)")
+        return ()
+    os.makedirs(os.path.dirname(os.path.abspath(base)) or ".", exist_ok=True)
+    first = info["solve_range"][0] if info.get("solve_range") else int(nuke.frame())
+    data = {k: res[k] for k in ("k1", "k2", "k3", "log_aniso") if k in res}
+    data.update({k: res[k] for k in ("n_constraints", "resolution") if k in res})
+    data.update(info)
+    data.update({
+        "node": group.fullName(),
+        "script": nuke.root().name(),
+        "write": write["file"].value() if write is not None else None,
+        "solved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "seconds": None if seconds is None else round(seconds, 1),
+        "metadata": _plate_metadata(group, first),
+    })
+    written = []
+    if "json" in kinds:
+        path = base + ".json"
+        with open(path, "w") as fh:
+            json.dump(data, fh, indent=2, default=str)
+        written.append(path)
+    if "nk" in kinds:
+        path = base + "_vignette.nk"
+        name = "Vignette_" + os.path.basename(base)
+        source = "%s  %s  (%s)" % (group.name(), os.path.basename(info.get("plate", "")), data["solved_at"])
+        with open(path, "w") as fh:
+            fh.write(vignette_node_nk(res, name, source))
+        written.append(path)
+    for path in written:
+        print("[vignette] wrote %s" % path)
+    return tuple(written)
+
+
+def render_solve(group, write=None):
+    """Solve one node for a render (no dialogs) and write its result files."""
+    t0 = time.time()
+    print("[vignette] %s: solve on render (%s)" % (group.fullName(), _render_mode(group)))
+    sys.stdout.flush()
+    kinds = result_kinds(group)
+    base = result_base(group, write) if kinds else None     # a bad path fails before the solve
+    res, info = solve_core(group)
+    return write_results(group, res, info, base, write, time.time() - t0, kinds)
+
+
+def before_render():
+    """nuke.addBeforeRender callback (init.py): solve the bamDeVe nodes upstream."""
+    write = nuke.thisNode()
+    for group in upstream_bamdeve(write):
+        mode = _render_mode(group)
+        if mode == "off":
+            continue
+        src = _sources(group)
+        if _solved_here.get(group.fullName()) == src:
+            continue                                   # another Write of this render
+        if mode != "always" and is_solved(group):
+            print("[vignette] %s: already solved - rendering its result" % group.fullName())
+            continue
+        render_solve(group, write)                     # raises -> the render fails
+        _solved_here[group.fullName()] = src
 
 
 # --------------------------------------------------------------------------- #

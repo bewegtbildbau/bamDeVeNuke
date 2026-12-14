@@ -4,11 +4,19 @@ Group {
  tile_color 0x7f5f00ff
  note_font_size 14
  addUserKnob {20 vig l "Vignette from Motion"}
- addUserKnob {26 info l "" +STARTLINE T "Estimate a lens vignette from motion.\nInputs:  0 = plate   1 = flow (SmartVector / RAFT)\nReads EXR files directly and NOT the nuke stream.\n1) Analyse: scans the footage and sets everything under 'advanced' to the best guess\n2) Solve: creates a Vignette node each time (plate / V)\nThis node's own output is V from the last solve; the values are under 'result'."}
+ addUserKnob {26 info l "" +STARTLINE T "Estimate a lens vignette from motion.\nInputs:  0 = plate   1 = flow (SmartVector / RAFT)\nReads EXR files directly and NOT the nuke stream.\n1) Analyse: scans the footage and sets everything under 'advanced' to the best guess\n2) Solve: creates a Vignette node each time (plate / V)\nThis node's own output is V from the last solve; the values are under 'result'.\nOne hit / farm: render a Write below this node (solve on render)."}
  addUserKnob {26 "" +STARTLINE}
  addUserKnob {22 analyse l "  Analyse  " T "import vignette_solve\nvignette_solve.analyse(nuke.thisNode())" +STARTLINE}
  addUserKnob {22 solve l "  Solve  " -STARTLINE T "import vignette_solve\nvignette_solve.solve(nuke.thisNode())"}
+ addUserKnob {22 analyse_solve l "  Analyse + Solve  " t "Analyse and then Solve in one go (no analysis report in between; it is under 'advanced')." -STARTLINE T "import vignette_solve\nvignette_solve.analyse_and_solve(nuke.thisNode())"}
  addUserKnob {26 analysis_status l "" +STARTLINE T "not analysed yet"}
+ addUserKnob {26 "" +STARTLINE}
+ addUserKnob {4 render_solve l "solve on render" t "Rendering a Write downstream of this node (farm, nuke -x or the GUI) runs Analyse + Solve first, so the Write renders the solved V.\nif not solved: only when there is no solve for the connected Reads yet.\nalways: solve on every render.\noff: just render the current values.\nNeeds bamDeVe's init.py on the plugin path (NUKE_PATH)." M {"if not solved" always off}}
+ addUserKnob {2 result_file l "result files" t "A render writes <name>.json (values, settings, quality, lens metadata) and <name>_vignette.nk (a Vignette node to paste).\nEmpty: next to the Write's file, named like it. TCL like \[value root.name] works."}
+ addUserKnob {6 write_json l "write .json" t "Write <name>.json when a render solves: the values, settings, quality and lens metadata." +STARTLINE}
+ write_json true
+ addUserKnob {6 write_nk l "write .nk (Vignette node)" t "Write <name>_vignette.nk when a render solves: a Vignette node for nodePaste in a template." -STARTLINE}
+ write_nk true
  addUserKnob {1 analysis_json +INVISIBLE}
  addUserKnob {26 "" +STARTLINE}
  addUserKnob {20 advanced l "advanced (set by Analyse)" n 1}
@@ -59,7 +67,7 @@ Group {
  addUserKnob {20 endGroup_result l endGroup n -1}
  addUserKnob {26 "" +STARTLINE}
  addUserKnob {26 author l "" +STARTLINE T "Erik Schneider / erik@bewegtbildbau.de"}
- addUserKnob {26 version l "" +STARTLINE T "bamDeVe 1.0 / Thank you Lumatic!"}
+ addUserKnob {26 version l "" +STARTLINE T "bamDeVe 1.1 / Thank you Lumatic!"}
 }
  Input {
   inputs 0

@@ -520,6 +520,38 @@ def _block_mean(arr: np.ndarray, factor: int) -> np.ndarray:
     return a.reshape(hc // factor, factor, wc // factor, factor, a.shape[2]).mean((1, 3))
 
 
+def resample_flow(flow: np.ndarray, full_shape, fac: int) -> np.ndarray:
+    """Flow rendered at another resolution than the plate -> the plate's ``fac`` grid.
+
+    ``flow`` is (h,w,2) in its own pixels and covers the same image as the plate
+    (``full_shape`` = plate (H, W)). Returns the (H//fac, W//fac, 2) flow in
+    downsampled-plate pixels, matching ``_block_mean(plate, fac)`` pixel centres
+    (so a proxy-resolution flow works like a full-resolution one).
+    """
+    H, W = full_shape
+    th, tw = H // fac, W // fac
+    fh, fw = flow.shape[:2]
+    rx, ry = W / float(fw), H / float(fh)                  # plate pixels per flow pixel
+    flow = np.stack([flow[..., 0] * rx, flow[..., 1] * ry], -1)   # -> plate pixels
+    m = int(min(fac / rx, fac / ry))
+    if m >= 2:                                             # flow much finer: pre-filter
+        flow = _block_mean(flow, m)
+        rx, ry = rx * m, ry * m
+    xs = (np.arange(tw) + 0.5) * fac / rx - 0.5            # target centres in flow pixels
+    ys = (np.arange(th) + 0.5) * fac / ry - 0.5
+    xs = np.clip(xs, 0, flow.shape[1] - 1)
+    ys = np.clip(ys, 0, flow.shape[0] - 1)
+    x0 = np.minimum(np.floor(xs).astype(np.int64), flow.shape[1] - 2).clip(0)
+    y0 = np.minimum(np.floor(ys).astype(np.int64), flow.shape[0] - 2).clip(0)
+    wx = (xs - x0)[None, :, None]
+    wy = (ys - y0)[:, None, None]
+    x1 = np.minimum(x0 + 1, flow.shape[1] - 1)
+    y1 = np.minimum(y0 + 1, flow.shape[0] - 1)
+    top = flow[y0][:, x0] * (1 - wx) + flow[y0][:, x1] * wx
+    bot = flow[y1][:, x0] * (1 - wx) + flow[y1][:, x1] * wx
+    return ((top * (1 - wy) + bot * wy) / fac).astype(np.float32)
+
+
 def _read_flow_layers(path: str, layers: dict, required: str) -> dict:
     """Read several flow layers from one EXR with a single decode.
 
@@ -609,19 +641,37 @@ class FrameCache:
         self._put(self._lum, fr, img)
         return img
 
+    def _plate_shape(self, fr):
+        """Learn the plate size (from its header if possible) before reading flow."""
+        if self.full_shape is not None:
+            return
+        if exr_read is not None:
+            try:
+                hdr = exr_read.read_header(self.plate_path_fn(fr))
+                self._set_shape((hdr["height"], hdr["width"]))
+                return
+            except Exception:
+                pass
+        self.lum(fr)
+
+    def _to_grid(self, flow):
+        """Flow (H,W,2) in its own pixels -> the downsampled plate grid, in its pixels."""
+        if flow.shape[:2] == self.full_shape:
+            return _block_mean(flow, self.fac) / self.fac
+        return resample_flow(flow, self.full_shape, self.fac)
+
     def flow(self, fr, layer):
         got = self._flow.get(fr)
         if got is not None and layer in got:
             self._flow.move_to_end(fr)
             return got[layer]
+        self._plate_shape(fr)
         want = {L: chs for L, chs in self.layers.items()
                 if L == layer or fr in self.layer_frames.get(L, ())}
         raw = _read_flow_layers(self.flow_path_fn(fr), want, layer)
-        self._set_shape(next(iter(raw.values()))[0].shape)
         got = dict(got or {})
         for L, (fwd, bwd) in raw.items():
-            got[L] = (_block_mean(fwd, self.fac) / self.fac,
-                      None if bwd is None else _block_mean(bwd, self.fac) / self.fac)
+            got[L] = (self._to_grid(fwd), None if bwd is None else self._to_grid(bwd))
         self.reads += 1
         self._put(self._flow, fr, got)
         return got[layer]
