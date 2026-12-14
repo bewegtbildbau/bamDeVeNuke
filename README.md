@@ -74,7 +74,14 @@ reuses it (`--raft` forces a new one). `--save-flow-res raft` keeps the small RA
 flow instead (the solver, CLI and gizmo, resamples it to the plate; other Nuke nodes such as VectorBlur expect plate-resolution vectors).
 
 RAFT runs at `--raft-long-side` (768) on `--device` (auto: CUDA, then MPS, then CPU).
-The analysis report goes to stderr; `--json out.json` also writes the results to a file.
+Results per plate go to a `bamDeVe` folder next to it: `<name>.json` (values, settings,
+predicted corner error), `<name>_vignette.nk` (a Vignette node for `nuke.nodePaste()`) and
+`<name>_vignette.exr` (V at the plate resolution, the same as the node renders). `--out`
+moves that folder (same tokens as `--save-flow`, e.g. `--out "{parent}/vignettes/{name}"`),
+`--write json,exr` picks the files, `--write none` writes none. A sequence that holds
+vectors (and maybe RGBA too, as SmartVector can write) is used as the flow of the plate next
+to it instead of being solved itself.
+The analysis report goes to stderr; `--json out.json` also writes all results to one file.
 `python solve_cli.py -h` lists every option.
 
 The solve itself needs only numpy. RAFT needs `torch` and `torchvision` (its weights

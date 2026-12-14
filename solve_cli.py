@@ -6,7 +6,9 @@ flow into a temp folder), then runs the gizmo's code path
 (``vignette_solve.probe`` / ``auto_setup`` / ``run_solve``): scans every flow
 source, picks the flow v sign, lens model and poly order, and solves. Prints one
 JSON line per plate (the fit plus the settings used) to stdout; the analysis
-report goes to stderr.
+report goes to stderr. Each plate also gets a result folder (default
+``<plate folder>/bamDeVe``) with ``<name>.json``, ``<name>_vignette.nk`` and
+``<name>_vignette.exr`` (--out, --write).
 
     # fully automatic: every plate sequence in the folder
     python solve_cli.py /shots/07_2b
@@ -37,12 +39,15 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import exr_sequences as es  # noqa: E402
 import vignette_solve as vs  # noqa: E402
 
 DEFAULT_SAVE_FLOW = "{dir}/{name}_flow/{name}_flow.{frame}.exr"
+DEFAULT_OUT = "{dir}/bamDeVe"
+OUT_KINDS = ("json", "nk", "exr")
 _FRAME_TOKEN = re.compile(r"\{frame\}|#+|%0?\d*d")
 
 
@@ -292,9 +297,78 @@ def solve(plate_pattern, flow_pattern, first, last, args):
                        reg_strength=args.reg, fb_thresh=args.fb_thresh,
                        fit_aniso=settings["fit_aniso"], long_side=args.long_side,
                        progress=_StderrProgress("solving", steps))
+    same = option is not None and (option["layer"], option["mode"], option["stride"]) == (layer, mode, stride)
+    res.update({"corner_error": option["pred"] if same and option["ok"] else None,
+                "independent_samples": option["n_eff"] if same else None})
     res.update({"layer": layer, "mode": "direct" if mode == 0 else "chain", "stride": stride,
                 "frames": frames, "n_pairs": len(frames), **settings})
     return res
+
+
+def _tokens(template, seq):
+    t = os.path.expanduser(template)
+    d = os.path.abspath(seq["dir"])
+    for k, v in {"{dir}": d, "{parent}": os.path.dirname(d), "{shot}": os.path.basename(d),
+                 "{name}": seq["name"]}.items():
+        t = t.replace(k, v)
+    return os.path.abspath(t)
+
+
+def out_dir(plate, args):
+    """The result folder for a plate (created, and checked to be writable), or None."""
+    if not args.write:
+        return None
+    d = _tokens(args.out, plate)
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError as e:
+        raise SystemExit("%s: cannot create the result folder %s (%s) - use --out" % (plate["name"], d, e))
+    if not os.access(d, os.W_OK):
+        raise SystemExit("%s: the result folder %s is not writable - use --out" % (plate["name"], d))
+    return d
+
+
+def vignette_field(width, height, k1, k2, k3=0.0, log_aniso=0.0):
+    """V at the plate resolution, exactly as the gizmo's own V output (row 0 = top)."""
+    import numpy as np
+    hd = 0.5 * np.hypot(width, height)
+    a = np.exp(log_aniso)
+    rx = a * (np.arange(width, dtype=np.float64) - (width - 1) / 2.0) / hd
+    ry = (np.arange(height, dtype=np.float64) - (height - 1) / 2.0) / hd / a
+    r2 = rx[None, :] ** 2 + ry[:, None] ** 2
+    return np.maximum(vs.V_MIN, 1 + r2 * (k1 + r2 * (k2 + r2 * k3))).astype(np.float32)
+
+
+def write_outputs(plate, out, folder, kinds):
+    """<name>.json, <name>_vignette.nk, <name>_vignette.exr in ``folder``; returns the paths."""
+    import numpy as np
+    import exr_write
+    base = os.path.join(folder, plate["name"])
+    paths = {}
+    if "exr" in kinds:
+        paths["exr"] = base + "_vignette.exr"
+        v = vignette_field(plate["width"], plate["height"], out["k1"], out["k2"],
+                           out.get("k3", 0.0), out.get("log_aniso", 0.0))
+        exr_write.write_channels(paths["exr"], {"R": v, "G": v, "B": v, "A": np.ones_like(v)},
+                                 half=True, attributes={
+                                     "software": "bamDeVe solve_cli",
+                                     "bamDeVe/k": "%r %r %r" % (out["k1"], out["k2"], out.get("k3", 0.0)),
+                                     "bamDeVe/log_aniso": repr(out.get("log_aniso", 0.0)),
+                                     "bamDeVe/plate": plate["pattern"]})
+    if "nk" in kinds:
+        paths["nk"] = base + "_vignette.nk"
+        source = "solve_cli  %s  (%s)" % (os.path.basename(plate["pattern"]), out["solved_at"])
+        with open(paths["nk"], "w") as fh:
+            fh.write(vs.vignette_node_nk(out, "Vignette_" + plate["name"], source))
+    if "json" in kinds:
+        paths["json"] = base + ".json"
+        out["outputs"] = dict(paths)
+        with open(paths["json"], "w") as fh:
+            json.dump(out, fh, indent=2, default=str)
+    for k in ("exr", "nk", "json"):
+        if k in paths:
+            _log("wrote %s" % paths[k])
+    return paths
 
 
 def run_plate(plate, flows, n_plates, args):
@@ -307,6 +381,8 @@ def run_plate(plate, flows, n_plates, args):
     _log(["", "=== %s  %s  %d frames (%d-%d)  %dx%d" % (
         plate["name"], plate["pattern"], len(frames), lo, hi, plate["width"], plate["height"])])
 
+    folder = out_dir(plate, args)                      # fails before the (long) solve
+    t0 = time.time()
     args.tmp_dirs = []
     try:
         if args.flow:
@@ -329,6 +405,11 @@ def run_plate(plate, flows, n_plates, args):
     out = {"plate": plate["pattern"], "name": plate["name"]}
     out.update(info)
     out.update(res)
+    out.update({"plate_size": [plate["width"], plate["height"]],
+                "solved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "seconds": round(time.time() - t0, 1)})
+    if folder:
+        out["outputs"] = write_outputs(plate, out, folder, args.write)
     return out
 
 
@@ -382,12 +463,24 @@ def main(argv=None):
     sv.add_argument("--fb-thresh", type=float, default=1.5)
     sv.add_argument("--long-side", type=int, help="default: 768 direct / 640 chain (as the gizmo)")
     sv.add_argument("--json", metavar="PATH", help="also write all results to this JSON file")
+    ot = ap.add_argument_group("results per plate")
+    ot.add_argument("--out", default=DEFAULT_OUT, metavar="TEMPLATE",
+                    help="result folder per plate; tokens {dir} {parent} {shot} {name}")
+    ot.add_argument("--write", default=",".join(OUT_KINDS), metavar="KINDS",
+                    help="which results to write there: any of json,nk,exr, or none")
     args = ap.parse_args(argv)
 
     if bool(args.folder) == bool(args.plate):
         ap.error("give a folder or --plate (not both)")
     if args.flow and not args.plate:
         ap.error("--flow goes with --plate (a folder's flow is found automatically)")
+    kinds = [k.strip().lower() for k in args.write.split(",") if k.strip()]
+    if kinds == ["none"]:
+        kinds = []
+    bad = [k for k in kinds if k not in OUT_KINDS]
+    if bad:
+        ap.error("--write: unknown %s (use json, nk, exr or none)" % ", ".join(bad))
+    args.write = tuple(kinds)
     args.tmp_root = os.path.abspath(args.tmp_dir) if args.tmp_dir else tempfile.gettempdir()
     os.makedirs(args.tmp_root, exist_ok=True)
 
@@ -408,7 +501,16 @@ def main(argv=None):
         if native and any(not s["readable"] for s in seqs):
             _log("   (not readable by exr_read: read with %s instead)" % native)
         plates = [s for s in seqs if s["plate"] and (s["readable"] or native)]
-        flows = [s for s in seqs if s["flow_layers"] and (s["readable"] or native) and not s["plate"]]
+        flows = [s for s in seqs if s["flow_layers"] and (s["readable"] or native)]
+        # an image+vectors sequence (e.g. SmartVector written with rgba) that another
+        # plate uses as its flow is that plate's flow, not a plate of its own
+        pure = [s for s in plates if not s["flow_layers"]]
+        used = set()
+        for p in pure:
+            m = match_flow(p, flows, len(pure))
+            if m is not None:
+                used.add(m["pattern"])
+        plates = [s for s in plates if s["pattern"] not in used]
         if args.seq:
             plates = [s for s in plates if any(q.lower() in s["name"].lower() for q in args.seq)]
         if not plates:
